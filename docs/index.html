@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitor de entradas</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --text: #1f2933; --muted: #616e7c; --line: #e1e4e8;
+    --ok: #1f8a4c; --ok-bg: #e3f5ea; --no: #b83232; --no-bg: #fbe9e9;
+    --warn: #a86b00; --warn-bg: #fdf3dc; --idle: #52606d; --idle-bg: #eceff2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --card: #181c22; --text: #e6e9ed; --muted: #9aa5b1; --line: #2a3038;
+      --ok: #4cc47f; --ok-bg: #12301f; --no: #f07171; --no-bg: #361818;
+      --warn: #f0b84c; --warn-bg: #352a12; --idle: #9aa5b1; --idle-bg: #232930;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); }
+  main { max-width: 560px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { font-size: 15px; font-weight: 600; color: var(--muted); margin: 0 0 12px; letter-spacing: .02em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px; margin-bottom: 14px; }
+  .status { border-width: 2px; }
+  .label { font-size: 14px; color: var(--muted); }
+  .big { font-size: 34px; font-weight: 750; margin: 2px 0 6px; line-height: 1.15; }
+  .detail { font-size: 14px; color: var(--muted); word-break: break-word; }
+  .ok   { background: var(--ok-bg);   border-color: var(--ok); }   .ok .big   { color: var(--ok); }
+  .no   { background: var(--no-bg);   border-color: var(--no); }   .no .big   { color: var(--no); }
+  .warn { background: var(--warn-bg); border-color: var(--warn); } .warn .big { color: var(--warn); }
+  .idle { background: var(--idle-bg); border-color: var(--idle); } .idle .big { color: var(--idle); }
+  .btn { display: block; text-align: center; margin-top: 14px; padding: 13px; border-radius: 10px;
+         background: var(--ok); color: #fff; font-weight: 650; text-decoration: none; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; font-size: 14px; }
+  .row + .row { border-top: 1px solid var(--line); }
+  .row span:first-child { color: var(--muted); }
+  .row span:last-child { text-align: right; }
+  .stale { color: var(--warn); font-weight: 600; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { padding: 8px 0; font-size: 14px; display: flex; gap: 10px; }
+  li + li { border-top: 1px solid var(--line); }
+  .dot { flex: 0 0 10px; height: 10px; border-radius: 50%; margin-top: 6px; }
+  .foot { font-size: 12px; color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>MONITOR DE ENTRADAS</h1>
+
+  <div id="status" class="card status idle">
+    <div class="label" id="sector">Cargando…</div>
+    <div class="big" id="big">—</div>
+    <div class="detail" id="detail"></div>
+    <a id="buy" class="btn" target="_blank" rel="noopener" hidden>Ir a la ticketera</a>
+  </div>
+
+  <div class="card">
+    <div class="row"><span>Última revisión</span><span id="checked">—</span></div>
+    <div class="row"><span>Estado actual desde</span><span id="changed">—</span></div>
+    <div class="row"><span>Frecuencia</span><span>cada 20 minutos aprox.</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Cambios de estado</h2>
+    <ul id="history"><li>Sin cambios registrados todavía.</li></ul>
+  </div>
+
+  <p class="foot">La página se actualiza sola cada minuto. El aviso al celular llega una sola vez, cuando se liberan entradas.</p>
+</main>
+
+<script>
+const TZ = "America/Argentina/Buenos_Aires";
+const VIEW = {
+  AVAILABLE: { cls: "ok",   text: "¡Hay entradas!", color: "var(--ok)" },
+  SOLD_OUT:  { cls: "no",   text: "Agotado",        color: "var(--no)" },
+  QUEUE:     { cls: "warn", text: "Sala de espera", color: "var(--warn)" },
+  BLOCKED:   { cls: "idle", text: "Sin datos: la página bloqueó al monitor", color: "var(--idle)" },
+  NOT_FOUND: { cls: "idle", text: "Sin datos: no encontré el sector",        color: "var(--idle)" },
+  ERROR:     { cls: "idle", text: "Sin datos: no pude leer la página",       color: "var(--idle)" },
+};
+const $ = (id) => document.getElementById(id);
+
+function fmt(iso) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleString("es-AR", { timeZone: TZ, day: "2-digit", month: "2-digit",
+                                                  hour: "2-digit", minute: "2-digit" });
+}
+function ago(iso) {
+  const min = Math.round((Date.now() - new Date(iso)) / 60000);
+  if (min < 1) return "recién";
+  if (min < 60) return `hace ${min} min`;
+  const h = Math.floor(min / 60);
+  return h < 48 ? `hace ${h} h` : `hace ${Math.floor(h / 24)} días`;
+}
+
+function render(s) {
+  const v = VIEW[s.state] || VIEW.ERROR;
+  $("status").className = "card status " + v.cls;
+  $("sector").textContent = `Sector ${s.sector || "Campo"}`;
+  $("big").textContent = v.text;
+  let detail = s.detail || "";
+  if (v.cls === "idle" && s.last_known) {
+    detail = `Último estado conocido: ${(VIEW[s.last_known] || {}).text || s.last_known}. ${detail}`;
+  }
+  $("detail").textContent = detail;
+
+  const buy = $("buy");
+  if (s.url && (s.state === "AVAILABLE" || s.state === "QUEUE")) { buy.href = s.url; buy.hidden = false; }
+  else buy.hidden = true;
+
+  const stale = (Date.now() - new Date(s.checked_at)) > 70 * 60000;
+  $("checked").innerHTML = "";
+  const c = document.createElement("span");
+  c.textContent = `${fmt(s.checked_at)} (${ago(s.checked_at)})` + (stale ? " · el monitor parece detenido" : "");
+  if (stale) c.className = "stale";
+  $("checked").appendChild(c);
+  $("changed").textContent = fmt(s.changed_at);
+
+  const ul = $("history");
+  ul.innerHTML = "";
+  const items = s.history || [];
+  if (!items.length) { ul.innerHTML = "<li>Sin cambios registrados todavía.</li>"; return; }
+  for (const h of items) {
+    const hv = VIEW[h.state] || VIEW.ERROR;
+    const li = document.createElement("li");
+    const dot = document.createElement("span");
+    dot.className = "dot"; dot.style.background = hv.color;
+    const txt = document.createElement("span");
+    txt.textContent = `${fmt(h.at)} · ${hv.text}`;
+    li.append(dot, txt);
+    ul.appendChild(li);
+  }
+}
+
+async function load() {
+  try {
+    const r = await fetch("status.json?t=" + Date.now(), { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    render(await r.json());
+  } catch (e) {
+    $("sector").textContent = "Todavía no hay datos";
+    $("big").textContent = "Esperando el primer chequeo";
+    $("detail").textContent = "Aparecen después de la primera corrida automática del monitor.";
+  }
+}
+load();
+setInterval(load, 60000);
+</script>
+</body>
+</html>
