@@ -59,7 +59,9 @@
 
   <div class="card">
     <div class="row"><span>Última revisión</span><span id="checked">—</span></div>
-    <div class="row"><span>Estado actual desde</span><span id="changed">—</span></div>
+    <div class="row"><span>Última lectura exitosa</span><span id="lastok">—</span></div>
+    <div class="row"><span>Lecturas exitosas</span><span id="rate">—</span></div>
+    <div class="row"><span>Último estado conocido desde</span><span id="changed">—</span></div>
     <div class="row"><span>Frecuencia</span><span>cada 20 minutos aprox.</span></div>
   </div>
 
@@ -77,7 +79,7 @@ const VIEW = {
   AVAILABLE: { cls: "ok",   text: "¡Hay entradas!", color: "var(--ok)" },
   SOLD_OUT:  { cls: "no",   text: "Agotado",        color: "var(--no)" },
   QUEUE:     { cls: "warn", text: "Sala de espera", color: "var(--warn)" },
-  BLOCKED:   { cls: "idle", text: "Sin datos: la página bloqueó al monitor", color: "var(--idle)" },
+  BLOCKED:   { cls: "idle", text: "Sin datos: la ticketera bloqueó esta revisión", color: "var(--idle)" },
   NOT_FOUND: { cls: "idle", text: "Sin datos: no encontré el sector",        color: "var(--idle)" },
   ERROR:     { cls: "idle", text: "Sin datos: no pude leer la página",       color: "var(--idle)" },
 };
@@ -118,6 +120,8 @@ function render(s) {
   if (stale) c.className = "stale";
   $("checked").appendChild(c);
   $("changed").textContent = fmt(s.changed_at);
+  $("lastok").textContent = s.last_ok_at ? `${fmt(s.last_ok_at)} (${ago(s.last_ok_at)})` : "ninguna todavía";
+  $("rate").textContent = s.checks ? `${s.checks_ok} de ${s.checks} (${Math.round(100 * s.checks_ok / s.checks)}%)` : "—";
 
   const ul = $("history");
   ul.innerHTML = "";
@@ -135,9 +139,24 @@ function render(s) {
   }
 }
 
+// En GitHub Pages lee el estado directo del repositorio: los commits del monitor
+// no siempre vuelven a publicar la página. Si falla, usa la copia publicada.
+async function fetchStatus() {
+  const t = "?t=" + Date.now(), opt = { cache: "no-store" };
+  const owner = (location.hostname.match(/^([^.]+)\.github\.io$/) || [])[1];
+  const repo = location.pathname.split("/")[1];
+  if (owner && repo) {
+    try {
+      const r = await fetch(`https://raw.githubusercontent.com/${owner}/${repo}/main/docs/status.json${t}`, opt);
+      if (r.ok) return r;
+    } catch (e) { /* sigue con la copia publicada */ }
+  }
+  return fetch("status.json" + t, opt);
+}
+
 async function load() {
   try {
-    const r = await fetch("status.json?t=" + Date.now(), { cache: "no-store" });
+    const r = await fetchStatus();
     if (!r.ok) throw new Error(r.status);
     render(await r.json());
   } catch (e) {
