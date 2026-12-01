@@ -50,6 +50,9 @@ QUEUE_RE = r"sala de espera|waiting room|fila virtual|est[aá]s en (la )?(cola|f
 # Señales de que la página nos bloqueó o muestra un desafío.
 BLOCK_RE = r"just a moment|un momento|verify you are human|verifica que eres|access denied|acceso denegado|captcha|attention required"
 
+# Encabezado de la lista de sectores. La lista solo muestra sectores con entradas.
+LIST_RE = r"seleccionar sector"
+
 ROW_SELECTOR = os.getenv("ROW_SELECTOR", "")
 WINDOW = int(os.getenv("WINDOW_LINES") or 3)
 CLICK_STEPS = json.loads(os.getenv("CLICK_STEPS") or "[]")
@@ -106,6 +109,8 @@ def evaluate(text, rows=()):
         return "AVAILABLE", " // ".join(available)
     if found:
         return "SOLD_OUT", " // ".join(d for _, d in found)
+    if _has(LIST_RE, text):
+        return "SOLD_OUT", "Campo no aparece entre los sectores disponibles."
     if _has(QUEUE_RE, text):
         return "QUEUE", "La página muestra una sala de espera / cola."
     if _has(BLOCK_RE, text):
