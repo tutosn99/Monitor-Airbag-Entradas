@@ -6,19 +6,22 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "run = chequear y avisar | check = chequear sin avisar | test = notificación de prueba"
+        description: "run = chequear, avisar y actualizar la página | check = solo mirar | test = notificación de prueba"
         type: choice
         options: [run, check, test]
-        default: check
+        default: run
+
+permissions:
+  contents: write # para guardar docs/status.json, que lee la página web
 
 concurrency:
   group: monitor-entradas
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
 
@@ -43,6 +46,20 @@ jobs:
         run: >
           python monitor.py
           ${{ github.event.inputs.mode == 'test' && '--test' || github.event.inputs.mode == 'check' && '--check' || '' }}
+
+      - name: Guardar estado para la página web
+        if: github.event.inputs.mode != 'test' && github.event.inputs.mode != 'check'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add docs/status.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Actualizar estado del monitor"
+          for i in 1 2 3; do
+            git pull --rebase --quiet && git push --quiet && exit 0
+            sleep 5
+          done
+          exit 1
 
       - name: Guardar captura y texto para depurar
         if: always()
