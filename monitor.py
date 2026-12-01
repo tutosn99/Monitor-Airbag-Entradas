@@ -15,18 +15,25 @@ Configuración por variables de entorno (solo las dos primeras son obligatorias)
   ROW_SELECTOR    selector CSS de cada fila de sector, si el texto plano no alcanza
   WINDOW_LINES    líneas a mirar debajo del nombre del sector (default: 3)
   NTFY_SERVER     servidor ntfy (default: https://ntfy.sh)
+  SECTOR_LABEL    nombre del sector para avisos y página (default: Campo)
+  STATE_FILE      archivo de estado (default: docs/status.json)
 
 Uso:
-  python monitor.py           # chequea y avisa si hay entradas
+  python monitor.py           # chequea, avisa si se liberaron y guarda el estado
   python monitor.py --check   # chequea e imprime el resultado, sin avisar
   python monitor.py --test    # manda una notificación de prueba
 
-Código de salida: 0 = chequeo ok, 2 = no pude leer la página (bloqueo, cambió, error).
+Avisa una sola vez cuando el sector se libera (no en cada chequeo) y guarda el estado en
+docs/status.json, que muestra la página web (docs/index.html).
+
+Código de salida: 0 en modo normal (los errores quedan en la página de estado);
+con --check, 2 si no pudo leer la página.
 """
 import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -37,7 +44,7 @@ SOLD_OUT_RE = os.getenv("SOLD_OUT_REGEX") or (
     r"|no\s+hay\s+(entradas|disponibilidad)|no\s+disponible|completo"
 )
 # Marcas de que el sector está a la venta (si aparecen antes que una de "agotado").
-AVAILABLE_RE = r"comprar|agregar|seleccionar|elegir|reservar|disponible|quedan|últimas|ultimas|cantidad"
+AVAILABLE_RE = os.getenv("AVAILABLE_REGEX") or r"ubicaci[oó]n\s+libre|\bcomprar\b|\bquedan\b|últimas|ultimas|\bdisponible\b"
 # Señales de sala de espera / cola virtual: suelen aparecer cuando abre la venta.
 QUEUE_RE = r"sala de espera|waiting room|fila virtual|est[aá]s en (la )?(cola|fila)|you are in (the )?(line|queue)"
 # Señales de que la página nos bloqueó o muestra un desafío.
@@ -59,22 +66,24 @@ def _has(pattern, text):
 def sector_statuses(text, rows=()):
     """Devuelve [(estado, descripción)] por cada aparición del sector.
 
-    estado = "AVAILABLE" | "SOLD_OUT". Un sector sin marca de agotado se considera
-    disponible: una falsa alarma cuesta un vistazo, un aviso perdido cuesta la entrada.
+    estado = "AVAILABLE" | "SOLD_OUT". Disponible solo con una marca positiva
+    (p. ej. "Ubicación libre" o "Comprar") cerca del nombre del sector.
+    Sin marca positiva se considera agotado: así el nombre del sector en el mapa
+    (un rótulo gris, sin entradas) no dispara un aviso falso.
     """
     found = []
     if rows:  # cada fila ya es "un sector": se evalúa completa
         for row in rows:
             if _has(SECTOR_RE, row):
-                state = "SOLD_OUT" if _has(SOLD_OUT_RE, row) else "AVAILABLE"
-                found.append((state, " | ".join(row.split())[:120]))
+                ok = _has(AVAILABLE_RE, row) and not _has(SOLD_OUT_RE, row)
+                found.append(("AVAILABLE" if ok else "SOLD_OUT", " | ".join(row.split())[:120]))
         return found
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     for i, line in enumerate(lines):
         if not _has(SECTOR_RE, line):
             continue
-        state, last = "AVAILABLE", i
+        state, last = "SOLD_OUT", i
         for j in range(i, min(i + WINDOW, len(lines))):
             if j > i and _has(SECTOR_RE, lines[j]):  # arranca otro sector tipo "Campo X"
                 break
@@ -83,6 +92,7 @@ def sector_statuses(text, rows=()):
                 state = "SOLD_OUT"
                 break
             if _has(AVAILABLE_RE, lines[j]):
+                state = "AVAILABLE"
                 break
         found.append((state, " | ".join(lines[i : last + 1])[:120]))
     return found
@@ -159,6 +169,94 @@ def notify(title, message, priority="urgent", click=None):
     resp.raise_for_status()
 
 
+STATE_FILE = Path(os.getenv("STATE_FILE") or "docs/status.json")
+SECTOR_LABEL = os.getenv("SECTOR_LABEL") or "Campo"
+ERROR_STATES = ("BLOCKED", "NOT_FOUND", "ERROR")
+ERROR_ALERT_AFTER = int(os.getenv("ERROR_ALERT_AFTER") or 3)  # 3 fallas seguidas = 1 hora
+
+
+def page_url():
+    repo = os.getenv("GITHUB_REPOSITORY", "")
+    if "/" not in repo:
+        return None
+    owner, name = repo.split("/", 1)
+    return f"https://{owner.lower()}.github.io/{name}/"
+
+
+def load_status():
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_status(status):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(status, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def update_status(prev, state, detail, now):
+    """Calcula el nuevo estado y si corresponde avisar.
+
+    Avisa UNA vez por apertura: cuando Campo pasa de agotado (o desconocido) a disponible.
+    Los errores pasajeros no borran lo último conocido, así que no generan avisos repetidos.
+    Devuelve (nuevo_estado, alerta) con alerta en None | AVAILABLE | QUEUE | BROKEN.
+    """
+    last_known = prev.get("last_known")
+    errors = prev.get("errors", 0)
+    error_alerted = prev.get("error_alerted", False)
+    history = list(prev.get("history", []))
+    alert = None
+
+    if state in ERROR_STATES:
+        errors += 1
+        if errors >= ERROR_ALERT_AFTER and not error_alerted:
+            alert = "BROKEN"
+    else:
+        errors, error_alerted = 0, False
+        if state == "AVAILABLE" and last_known != "AVAILABLE":
+            alert = "AVAILABLE"
+        elif state == "QUEUE" and last_known not in ("QUEUE", "AVAILABLE"):
+            alert = "QUEUE"
+        if state != last_known:
+            history.insert(0, {"state": state, "at": now, "detail": detail})
+        last_known = state
+
+    new = {
+        "sector": SECTOR_LABEL,
+        "state": state,
+        "detail": detail,
+        "last_known": last_known,
+        "checked_at": now,
+        "changed_at": prev.get("changed_at") if prev.get("state") == state else now,
+        "errors": errors,
+        "error_alerted": error_alerted,
+        "url": os.getenv("TICKET_URL", ""),
+        "history": history[:30],
+    }
+    return new, alert
+
+
+def send_alert(alert, detail, prev, status):
+    url = os.getenv("TICKET_URL")
+    try:
+        if alert == "AVAILABLE":
+            notify(f"Se liberaron entradas de {SECTOR_LABEL.upper()}",
+                   f"{detail}\nEntrá YA a comprar.", "urgent", url)
+        elif alert == "QUEUE":
+            notify("Sala de espera detectada", "Puede que haya abierto la venta. Revisá ya.", "high", url)
+        elif alert == "BROKEN":
+            notify("El monitor no puede leer la pagina",
+                   f"Falló {status['errors']} veces seguidas. Mirá la página de estado.", "default", page_url())
+            status["error_alerted"] = True
+        print(f"Aviso enviado: {alert}")
+    except Exception as exc:
+        # Si el aviso falla, no se marca como enviado: se reintenta en la próxima corrida.
+        print(f"ERROR enviando el aviso: {type(exc).__name__}")
+        if alert in ("AVAILABLE", "QUEUE"):
+            status["last_known"] = prev.get("last_known")
+
+
 def main(argv):
     if "--test" in argv:
         notify("Monitor de entradas: prueba", "Si ves esto, los avisos funcionan.", priority="default")
@@ -168,21 +266,23 @@ def main(argv):
     url = os.environ["TICKET_URL"]
     try:
         text, rows = fetch_page(url)
+        state, detail = evaluate(text, rows)
     except Exception as exc:  # no imprimir la URL: en repos públicos el log es público
         msg = str(exc).replace(url, "<URL>")[:300]
+        state, detail = "ERROR", f"No pude leer la página: {type(exc).__name__}"
         print(f"ERROR leyendo la página: {type(exc).__name__}: {msg}")
-        return 2
-
-    state, detail = evaluate(text, rows)
     print(f"Estado: {state} | {detail}")
 
-    if "--check" in argv:
-        return 2 if state in ("BLOCKED", "NOT_FOUND") else 0
-    if state == "AVAILABLE":
-        notify("Entradas de CAMPO: posible disponibilidad", f"{detail}\nEntrá YA a comprar.", "urgent", url)
-    elif state == "QUEUE":
-        notify("Sala de espera detectada", "Puede que haya abierto la venta. Revisá ya.", "high", url)
-    return 2 if state in ("BLOCKED", "NOT_FOUND") else 0
+    if "--check" in argv:  # solo mirar: no avisa ni guarda nada
+        return 2 if state in ERROR_STATES else 0
+
+    prev = load_status()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    status, alert = update_status(prev, state, detail, now)
+    if alert:
+        send_alert(alert, detail, prev, status)
+    save_status(status)
+    return 0
 
 
 if __name__ == "__main__":
